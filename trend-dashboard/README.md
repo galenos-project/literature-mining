@@ -86,7 +86,8 @@ study-type profile. It reads `topic_study_types`, a small derived table of
 papers per study type per topic that `import_notebook_outputs.py` rebuilds
 at the end of every import, together with `topic_relations` (the topic
 page's related topics; thresholds `RELATED_MIN_KEYWORDS` and
-`RELATED_MIN_PAPER_SHARE` in the importer). Running the importer with no
+`RELATED_MIN_PAPER_SHARE` in `scripts/topic_overlap.py`, which also defines
+the pipeline's duplicate-topic merging). Running the importer with no
 arguments just rebuilds these two tables.
 
 ### Chart images for other websites
@@ -163,6 +164,45 @@ refits everything, and does a full `init_db.py --reset` + reimport
 (topic ids aren't stable across a full-corpus
 refit, so this is a full rebuild each run, not an incremental patch).
 
+### Topic assignment
+
+A paper is assigned to every topic whose BERTopic `approximate_distribution`
+probability is above `ASSIGNMENT_THRESHOLD` (0.08), so it can be in several.
+A paper above it in no topic -- usually because its probability is split
+between several similar topics -- is assigned to the topic HDBSCAN clustered
+it into, unless it's an HDBSCAN outlier. On the October 2026 corpus this
+raised coverage from 77% to 86% of papers. Each run also writes
+`pipeline_data/topic_scores.csv.gz` (per paper: its cluster topic and top 5
+topics with their probabilities), so assignment rules can be evaluated
+without refitting the model.
+
+### Merging duplicate topics
+
+HDBSCAN often finds several sub-themes of one subject (e.g. ketamine
+neuroimaging vs ketamine as an antidepressant) whose papers the probability
+step then assigns to all of them, so they would show the same papers and
+trend under different names. Right after fitting, the pipeline merges groups
+of topics where the shared papers are at least 80% of the smaller topic's AND
+at least 50% of the larger topic's (`DUPLICATE_MIN_SHARE_*` in
+`scripts/topic_overlap.py` -- a stricter cousin of the "related topics"
+rule; requiring both directions keeps a small subtopic inside a broad topic
+separate). BERTopic's `merge_topics` recomputes the merged topics' keywords,
+and the topic probabilities are recomputed on the merged model, so
+everything downstream -- assignments, history links, names, trends and the
+dashboard -- works on the merged topics. Each run prints the merged groups.
+On the November 2026 corpus this merged 83 of 988 topics into 54 groups.
+
+### Topic names
+
+New topics are named by the LLM from their keywords. A topic that continues
+one from the previous run keeps its name, but every run re-rates that name
+(1-5) against the topic's current keywords and its most representative
+papers; a name rated 2 or lower is replaced only if a newly generated name
+rates higher. Each run prints the renames, and the topic page's History
+table shows the name in each month. On November 2026's topics this would
+have rated 93% of names 4-5, and caught every deliberately wrong name in a
+test.
+
 ### Study type and grey literature
 
 Every paper gets two further labels, stored in `papers.csv` (and the
@@ -228,6 +268,7 @@ scripts/
   generate_sample_data.py       Synthetic demo dataset
   import_notebook_outputs.py    Template loader for real exports
   export_chart_images.py        Static SVGs of the home page charts (static/exports/)
+  topic_overlap.py              Topic overlap measures: related topics + duplicate merging
 templates/                      Jinja2 pages (base, index, topic, month, 404)
 static/css/style.css            Design system
 static/js/main.js               Plotly charts + dropdown + click-through

@@ -54,6 +54,8 @@ import re
 import sqlite3
 from datetime import date
 
+import topic_overlap  # scripts/topic_overlap.py: shared with update_data_monthly.py
+
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DB_PATH = os.path.join(BASE_DIR, "data", "galenos.db")
 
@@ -383,47 +385,25 @@ def build_topic_study_types(conn):
     print(f"  topic study-type counts rebuilt ({n} topics)")
 
 
-# Related topics (topic_relations): >= 8 of 15 shared keywords, or more than
-# half of the smaller topic's papers shared.
-RELATED_MIN_KEYWORDS = 8
-RELATED_MIN_PAPER_SHARE = 0.5
-
-
 def build_topic_relations(conn):
     """Rebuild the derived topic_relations table from topics.keywords and
-    paper_topics (see schema.sql)."""
+    paper_topics (see schema.sql). "Related" is defined in topic_overlap.py,
+    shared with the monthly pipeline's duplicate-topic merging."""
     conn.execute("DELETE FROM topic_relations")
-    n_papers = dict(conn.execute("SELECT topic_id, COUNT(*) FROM paper_topics GROUP BY topic_id").fetchall())
-    shared = {
-        (a, b): n
-        for a, b, n in conn.execute(
-            """
-            SELECT a.topic_id, b.topic_id, COUNT(*)
-            FROM paper_topics a JOIN paper_topics b
-              ON a.paper_id = b.paper_id AND a.topic_id < b.topic_id
-            GROUP BY a.topic_id, b.topic_id
-            """
-        )
-    }
     keywords = {}
     for topic_id, raw in conn.execute("SELECT topic_id, keywords FROM topics"):
         try:
-            keywords[topic_id] = {k.lower() for k in json.loads(raw or "[]")}
+            keywords[topic_id] = json.loads(raw or "[]")
         except (TypeError, ValueError):
-            keywords[topic_id] = set()
-    ids = sorted(keywords)
+            keywords[topic_id] = []
+    per_paper = {}
+    for paper_id, topic_id in conn.execute("SELECT paper_id, topic_id FROM paper_topics"):
+        per_paper.setdefault(paper_id, []).append(topic_id)
     rows = []
-    for i, a in enumerate(ids):
-        for b in ids[i + 1:]:
-            kw = len(keywords[a] & keywords[b])
-            n_shared = shared.get((a, b), 0)
-            na, nb = n_papers.get(a, 0), n_papers.get(b, 0)
-            smaller = min(na, nb)
-            if kw >= RELATED_MIN_KEYWORDS or (smaller and n_shared / smaller > RELATED_MIN_PAPER_SHARE):
-                share_a = n_shared / na if na else 0.0
-                share_b = n_shared / nb if nb else 0.0
-                rows.append((a, b, kw, n_shared, share_a, share_b))
-                rows.append((b, a, kw, n_shared, share_b, share_a))
+    for p in topic_overlap.topic_pairs(per_paper.values(), keywords):
+        if p.a in keywords and p.b in keywords and p.is_related:
+            rows.append((p.a, p.b, p.keyword_overlap, p.shared_papers, p.share_of(p.a), p.share_of(p.b)))
+            rows.append((p.b, p.a, p.keyword_overlap, p.shared_papers, p.share_of(p.b), p.share_of(p.a)))
     conn.executemany(
         "INSERT INTO topic_relations (topic_id, related_topic_id, keyword_overlap, shared_papers, "
         "paper_share, related_paper_share) VALUES (?, ?, ?, ?, ?, ?)",

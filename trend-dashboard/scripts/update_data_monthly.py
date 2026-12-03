@@ -5,10 +5,13 @@ Replaces running the original notebooks by hand each month:
   1. fetch_papers()               -- full OpenAlex refetch of the rolling corpus window, incl. a
                                      GreyLiterature flag from OpenAlex's work type / venue metadata
   2. classify_study_types()       -- LLM study-design label per paper, cached in study_types.csv
-  3. fit_topic_model()            -- BERTopic refit on the FULL corpus
-  4. build_paper_topic_matrix()   -- binary Topic0..N columns, thresholded
+  3. fit_topic_model()            -- BERTopic refit on the FULL corpus, then
+     merge_duplicate_topics()     -- merge topics with near-identical paper sets (topic_overlap.py)
+  4. build_paper_topic_matrix()   -- binary Topic0..N columns: probability > threshold, plus
+                                     each otherwise-unassigned paper's HDBSCAN cluster topic
   5. map_to_previous_run()        -- link topics to the previous run's (history/), inheriting names
-  6. name_topics()                -- LLM-based short names from keywords, for topics not carried over
+  6. name_topics()                -- LLM-based short names for new topics; carried-over names are
+                                     re-rated each run and replaced if a new name fits clearly better
   7. build_monthly_mentions()     -- wide PubDate,Topic0,Topic1,... counts
   8. fit_trend_model()            -- GRU walk-forward prediction + Trendy/RankSum
   9. archive_run()                -- topics + assignments saved to history/<YYYY-MM>/
@@ -83,7 +86,9 @@ OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY")  # optional; unlocks OpenA
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")      # DeepInfra token (used with the base_url below)
 
 
-ASSIGNMENT_THRESHOLD = 0.08     # per the paper's methodology
+ASSIGNMENT_THRESHOLD = 0.08     # per the paper's methodology; papers below it in every topic fall back
+                                # to their HDBSCAN cluster's topic, if any (see build_paper_topic_matrix)
+TOPIC_SCORES_TOP_N = 5          # per-paper top topic scores kept in topic_scores.csv.gz
 UMAP_RANDOM_STATE = 73          # fixed so re-running the topic stage on the same corpus gives the same topics
                                 # (UMAP is otherwise nondeterministic; fixing it also makes UMAP single-threaded)
 TOPIC_MATCH_MIN_KEYWORDS = 10       # a topic continues one from the previous run if at least this many of the
@@ -669,19 +674,86 @@ def summarize_topic_model(topic_model):
             print(f"    {int((sizes < thresh).sum())} topic(s) with < {thresh} papers")
 
 
+def merge_duplicate_topics(topic_model, docs, topic_distr):
+    """Merge groups of topics whose papers are near-identical (the
+    "duplicate" rule in topic_overlap.py: most of the smaller topic's AND at
+    least half of the larger topic's papers shared, under assign_topics).
+    HDBSCAN often finds distinct sub-themes -- e.g. ketamine neuroimaging vs
+    ketamine as an antidepressant -- whose papers approximate_distribution
+    then assigns to all of them, so they'd show the same papers and trend
+    under several names. BERTopic's merge_topics() recomputes the merged
+    topics' keywords and renumbers topics by size; the distribution is then
+    recomputed on the merged model. Returns (topic_distr, groups merged)."""
+    import topic_overlap
+
+    binary, _ = assign_topics(topic_distr, topic_model.topics_)
+    rows, cols = np.nonzero(binary)
+    per_paper = np.split(cols, np.searchsorted(rows, np.arange(1, binary.shape[0])))
+    keywords = topic_keywords(topic_model, topic_distr.shape[1])
+    groups = topic_overlap.duplicate_groups(topic_overlap.topic_pairs((c.tolist() for c in per_paper), keywords))
+    if not groups:
+        print("  no duplicate topics to merge")
+        return topic_distr, []
+    sizes = binary.sum(axis=0)
+    print(f"  merging {sum(len(g) for g in groups)} topics in {len(groups)} groups of near-identical papers:")
+    for g in groups:
+        print("    " + " + ".join(f"[{', '.join(keywords[t][:3])}] ({sizes[t]})" for t in g))
+    topic_model.merge_topics(docs, [[int(t) for t in g] for g in groups])
+    topic_distr, _ = topic_model.approximate_distribution(docs)
+    print(f"  {topic_distr.shape[1]} topics after merging")
+    return topic_distr, groups
+
+
 # ==========================================================================
 # 4. Binary paper-topic assignment matrix
 # ==========================================================================
 
-def build_paper_topic_matrix(papers_df, topic_distr, threshold=ASSIGNMENT_THRESHOLD):
-    """Return a DataFrame with the papers.csv columns plus binary
-    Topic0..TopicN columns, matching the paper-topic assignment file
-    format the importer expects."""
+def assign_topics(topic_distr, cluster_labels, threshold=ASSIGNMENT_THRESHOLD):
+    """Binary (papers x topics) assignment: every topic whose
+    approximate_distribution probability is above `threshold` (so a paper
+    can be in several); a paper above it in no topic -- typically one whose
+    probability is split between several similar topics -- goes to the
+    topic HDBSCAN clustered it into (`cluster_labels`, BERTopic's topics_),
+    unless it's an HDBSCAN outlier (-1). On the October 2026 corpus the
+    fallback took coverage from 77% to 86% of papers; a lower probability
+    floor instead would have added many near-tie, often wrong assignments.
+    Returns (binary, number of papers assigned by the fallback)."""
     n_topics = topic_distr.shape[1]
-    binary = (topic_distr > threshold).astype(int)
-    topic_cols = pd.DataFrame(binary, columns=[f"Topic{i}" for i in range(n_topics)])
+    binary = (topic_distr > threshold).astype(np.int8)
+    labels = np.asarray(cluster_labels)
+    fallback = (binary.sum(axis=1) == 0) & (labels >= 0) & (labels < n_topics)
+    binary[np.where(fallback)[0], labels[fallback]] = 1
+    return binary, int(fallback.sum())
+
+
+def build_paper_topic_matrix(papers_df, topic_distr, cluster_labels, threshold=ASSIGNMENT_THRESHOLD):
+    """Return a DataFrame with the papers.csv columns plus binary
+    Topic0..TopicN columns (see assign_topics), matching the paper-topic
+    assignment file format the importer expects."""
+    binary, n_fallback = assign_topics(topic_distr, cluster_labels, threshold)
+    n_none = int((binary.sum(axis=1) == 0).sum())
+    print(f"  {len(binary) - n_none - n_fallback} papers above the {threshold} threshold, "
+          f"{n_fallback} added to their cluster's topic, {n_none} in no topic "
+          f"({1 - n_none / max(len(binary), 1):.1%} covered)")
+    topic_cols = pd.DataFrame(binary, columns=[f"Topic{i}" for i in range(binary.shape[1])])
     out = pd.concat([papers_df.reset_index(drop=True), topic_cols], axis=1)
     return out
+
+
+def write_topic_scores(path, papers_df, topic_distr, cluster_labels, top_n=TOPIC_SCORES_TOP_N):
+    """Save each paper's HDBSCAN cluster topic and its top_n topics by
+    approximate_distribution probability (PaperId, ClusterTopic, Topic1,
+    Score1, ..., TopicN, ScoreN): a compact trace of how close papers came
+    to each topic, for tuning assignment rules without refitting."""
+    n = min(top_n, topic_distr.shape[1])
+    top = np.argsort(-topic_distr, axis=1)[:, :n]
+    scores = np.take_along_axis(topic_distr, top, axis=1)
+    out = pd.DataFrame({"PaperId": papers_df["PaperId"].to_numpy(), "ClusterTopic": np.asarray(cluster_labels)})
+    for j in range(n):
+        out[f"Topic{j + 1}"] = top[:, j]
+        out[f"Score{j + 1}"] = scores[:, j].round(5)
+    out.to_csv(path, index=False)
+    print(f"  wrote per-paper top-{n} topic scores to {path}")
 
 
 # ==========================================================================
@@ -841,27 +913,93 @@ def archive_run(history_dir, label, topics_df, paper_topic_matrix, predictions_d
 # 6. Topic naming
 # ==========================================================================
 
-def name_topics(keywords, inherited_names):
-    """Topics that continue one from the previous run keep its name
-    (`inherited_names`: topic id -> name); the rest are named by the LLM
-    from their keywords, falling back to the top three keywords if the
-    call fails."""
+NAMING_WORKERS = STUDY_TYPE_WORKERS  # concurrent LLM requests
+NAME_REVISIT_MAX_RATING = 2  # carried-over names rated this or lower get a replacement candidate
+
+NAME_PROMPT = ("Please give a concise phrase to describe the main research topic within the field of mental health "
+               "that unifies the following words and indicates the mental health relevance: {keywords}. "
+               "Please return only the word or phrase with no explanation. Topic: ")
+
+# Rating rather than a keep/replace question: asked "keep unless clearly
+# wrong", the model kept even absurd names. On November 2026's topics this
+# rated 93% of current names 4-5, every random wrong name 1-2, and half of
+# the names borrowed from a closely related topic 1-2.
+NAME_RATING_PROMPT = """Here is a research topic from the mental health literature, described by its 15 most characteristic keywords and some of its papers.
+
+Keywords: {keywords}
+Papers:
+{titles}
+
+How well does the name "{name}" describe this topic as a whole?
+5 = accurate; 4 = good but slightly narrow or broad; 3 = partly right; 2 = mostly wrong; 1 = about something else.
+Answer with the single digit only."""
+
+
+def _llm_name(client, keywords):
+    return llm_complete(client, NAME_PROMPT.format(keywords=keywords), temperature=0).strip().strip('"')
+
+
+def _rate_name(client, name, keywords, titles):
+    """1-5 fit of `name` to a topic, or None if the LLM call fails."""
+    prompt = NAME_RATING_PROMPT.format(name=name, keywords=", ".join(keywords),
+                                       titles="\n".join(f"- {t}" for t in titles))
+    for _ in range(3):
+        try:
+            match = re.search(r"[1-5]", llm_complete(client, prompt, temperature=0, max_tokens=3))
+            return int(match.group()) if match else None
+        except Exception:
+            time.sleep(2)
+    return None
+
+
+def name_topics(keywords, inherited_names, representative_titles):
+    """Name this run's topics. New topics (not in `inherited_names`: topic
+    id -> name carried over from the previous run) are named by the LLM from
+    their keywords, falling back to their top three keywords if the call
+    fails. Carried-over names are revisited: each is rated 1-5 against the
+    topic's current keywords and most representative papers
+    (`representative_titles`: topic id -> titles); one rated
+    NAME_REVISIT_MAX_RATING or lower is replaced only if a newly generated
+    name rates higher, so names don't drift for small gains.
+    Returns ({topic id: name}, {topic id: (old name, new name)})."""
+    from concurrent.futures import ThreadPoolExecutor
+
     to_name = sorted(t for t in keywords if t not in inherited_names)
     print(f"  {len(keywords) - len(to_name)} topic name(s) carried over; {len(to_name)} to name")
     results = dict(inherited_names)
-    if not to_name:
-        return results
-
     client = llm_client()
 
-    for topic_id in to_name:
+    def name_new(topic_id):
         try:
-            name = llm_complete(client, f"Please give a concise phrase to describe the main research topic within the field of mental health that unifies the following words and indicates the mental health relevance: {keywords[topic_id]}. Please return only the word or phrase with no explanation. Topic: ").strip()
+            return topic_id, _llm_name(client, keywords[topic_id])
         except Exception as e:
             print(f"  LLM naming failed for topic {topic_id} ({e}); using its top keywords instead")
-            name = ", ".join(keywords[topic_id][:3])
-        results[topic_id] = name
-    return results
+            return topic_id, ", ".join(keywords[topic_id][:3])
+
+    def revisit(topic_id):
+        old = inherited_names[topic_id]
+        titles = representative_titles.get(topic_id, [])
+        rating = _rate_name(client, old, keywords[topic_id], titles)
+        if rating is None or rating > NAME_REVISIT_MAX_RATING:
+            return topic_id, None
+        try:
+            new = _llm_name(client, keywords[topic_id])
+        except Exception:
+            return topic_id, None
+        new_rating = _rate_name(client, new, keywords[topic_id], titles)
+        if new and new.lower() != old.lower() and new_rating is not None and new_rating > rating:
+            return topic_id, (old, new, rating, new_rating)
+        return topic_id, None
+
+    with ThreadPoolExecutor(max_workers=NAMING_WORKERS) as pool:
+        results.update(pool.map(name_new, to_name))
+        revisits = list(pool.map(revisit, sorted(inherited_names)))
+    renamed = {t: r for t, r in revisits if r}
+    print(f"  revisited {len(inherited_names)} carried-over name(s): {len(renamed)} renamed")
+    for t, (old, new, rating, new_rating) in sorted(renamed.items()):
+        print(f"    topic {t}: \"{old}\" (fit {rating}/5) -> \"{new}\" ({new_rating}/5)")
+        results[t] = new
+    return results, {t: (old, new) for t, (old, new, _, _) in renamed.items()}
 
 
 # ==========================================================================
@@ -1305,10 +1443,14 @@ def run_pipeline(data_dir, since=None, skip_fetch=False, skip_topic_model=False,
         n_topics = topic_distr.shape[1]
         print(f"  found {n_topics} topics across {len(docs)} documents")
         summarize_topic_model(topic_model)
+        topic_distr, _ = merge_duplicate_topics(topic_model, docs, topic_distr)
+        n_topics = topic_distr.shape[1]
 
         print("[4/9] Building the binary paper-topic assignment matrix...")
-        paper_topic_matrix = build_paper_topic_matrix(papers_df, topic_distr)
+        paper_topic_matrix = build_paper_topic_matrix(papers_df, topic_distr, topic_model.topics_)
         paper_topic_matrix.to_csv(paper_topics_path, index=False)
+        write_topic_scores(os.path.join(data_dir, "topic_scores.csv.gz"), papers_df, topic_distr,
+                           topic_model.topics_)
 
         print(f"[5/9] Mapping topics onto the previous run's ({history_dir})...")
         keywords = topic_keywords(topic_model, n_topics)
@@ -1318,7 +1460,10 @@ def run_pipeline(data_dir, since=None, skip_fetch=False, skip_topic_model=False,
 
         print("[6/9] Naming topics...")
         inherited = {int(r.Topic): r.InheritedName for r in mapping.itertuples() if r.Matched}
-        names = name_topics(keywords, inherited)
+        title_by_doc = dict(zip(docs, papers_df["PaperTitle"].fillna("").astype(str)))
+        representative_titles = {t: [title_by_doc.get(d, d[:200]) for d in (topic_model.get_representative_docs(t) or [])]
+                                 for t in range(n_topics)}
+        names, _ = name_topics(keywords, inherited, representative_titles)
         topics_df = pd.DataFrame({"Topic": range(n_topics),
                                   "Name": [names[t] for t in range(n_topics)],
                                   "Words": [keywords[t] for t in range(n_topics)]})
